@@ -114,19 +114,25 @@ func makeLeftContextProvider(_ options: AzooKeySkkserv) -> LeftContextProvider? 
         }
         logger.notice("Left context: ax (allowlist: \(reader.allowlist.map { $0.sorted().joined(separator: ",") } ?? "all apps except denylist")).")
         let logStatus = options.logContextStatus
+        let recent = RecentLeftContext()
         return {
             let start = ContinuousClock.now
             let outcome = reader.readWithOutcome()
             let elapsed = ContinuousClock.now - start
             switch outcome {
-            case let .text(text, app, path):
+            case let .text(text, app, pid, path):
                 if logStatus { logger.notice("context: \(app): read \(text.count) chars via \(path) in \(elapsed)") }
+                recent.store(text, pid: pid)
                 return .text(text)
             case let .skipped(reason, app):
                 if logStatus { logger.notice("context: \(app ?? "-"): skipped (\(reason)) in \(elapsed)") }
                 return .none
             case .busy:
-                if logStatus { logger.notice("context: -: busy, reusing a recent result if any, in \(elapsed)") }
+                if let text = recent.take(currentPID: AXLeftContextReader.frontmostWindowOwnerPID()) {
+                    if logStatus { logger.notice("context: -: busy, using the read from < 2 s ago (\(text.count) chars) in \(elapsed)") }
+                    return .text(text)
+                }
+                if logStatus { logger.notice("context: -: busy, no recent read in \(elapsed)") }
                 return .unavailable
             }
         }

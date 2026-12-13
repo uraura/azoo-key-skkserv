@@ -12,8 +12,7 @@ public enum LeftContextRead: Sendable {
     case text(String)
     /// No context for this field (policy, unsupported app, cursor at start, ...).
     case none
-    /// The app was momentarily busy and could not answer. The server may then reuse a result
-    /// it just computed with context for the same reading.
+    /// The app could not answer (busy) and no recent read was available.
     case unavailable
 }
 

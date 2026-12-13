@@ -14,6 +14,11 @@
 //     reads the whole value of the field.
 //   - Never performs AX actions or sets attributes.
 //
+// When the app cannot answer at conversion time (it is typically blocked waiting for the IME,
+// which is waiting for this server), the text read for an earlier request in the same app
+// within the last 2 seconds is used instead. That text is kept only in memory, for at most
+// 2 seconds, and is never logged or written anywhere.
+//
 // It returns nothing when: the process is not trusted for Accessibility, the focused
 // element is a secure (password) field, the app is on the denylist or not on the
 // allowlist, the element does not support reading a range, or any call fails or times out.
@@ -74,7 +79,7 @@ struct AXLeftContextReader: Sendable {
     /// Outcome of one read. `skipped` carries a reason for the opt-in status log; it never
     /// contains text from the app.
     enum Outcome {
-        case text(String, app: String, path: String)
+        case text(String, app: String, pid: pid_t, path: String)
         case skipped(String, app: String?)
         /// The app could not answer in time; the caller may fall back to a recent result.
         case busy
@@ -143,7 +148,7 @@ struct AXLeftContextReader: Sendable {
         guard error == .success, let text = result as? String else {
             return .skipped("string-for-range unsupported (AXError \(error.rawValue), role \(role ?? "?"))", app: bundleID)
         }
-        return .text(text, app: bundleID, path: path)
+        return .text(text, app: bundleID, pid: pid, path: path)
     }
 
     /// PID of the owner of the frontmost on-screen window at the normal window layer.
@@ -170,6 +175,27 @@ struct AXLeftContextReader: Sendable {
             return CFGetTypeID(value) == AXValueGetTypeID() ? (value as! T) : nil
         }
         return value as? T
+    }
+}
+/// Holds the last text read, for at most `lifetime`, to answer when the app is busy.
+/// In memory only; never logged or persisted.
+@MainActor final class RecentLeftContext {
+    let lifetime: Duration = .seconds(2)
+    private var last: (text: String, pid: pid_t, time: ContinuousClock.Instant)?
+
+    func store(_ text: String, pid: pid_t) {
+        last = (text, pid, .now)
+    }
+
+    /// The held text if it is fresh and from the app that owns the frontmost window now.
+    /// Expired text is dropped.
+    func take(currentPID: pid_t?) -> String? {
+        guard let entry = last else { return nil }
+        guard ContinuousClock.now - entry.time < lifetime else {
+            last = nil
+            return nil
+        }
+        return entry.pid == currentPID ? entry.text : nil
     }
 }
 #endif
