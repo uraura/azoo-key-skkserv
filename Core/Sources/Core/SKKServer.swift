@@ -67,17 +67,33 @@ private func sanitizeYomi(yomi: String) -> String {
         .replacing(/([ぁ-ん])[a-z]$/) { matches in matches.1 }
 }
 
+/// Mutable per-server state (the struct itself is immutable).
+@MainActor final class ConversionState {
+    var cache: [(key: Int, candidates: [String])] = []
+    #if canImport(llama)
+    var scorer: ZenzScorer?
+    #endif
+    var scorerFailed = false
+}
+
 @MainActor public struct SKKServer {
     let allocator = ByteBufferAllocator()
     let converter: KanaKanjiConverter
     let version: String
     let logger: Logger
     let weightURL: URL
+    /// How many top candidates to rescore with the model when there is left context (0 = off).
+    let rerankCount: Int
+    /// Number of recent results kept for repeated requests (0 = no cache).
+    let cacheSize: Int
+    let state = ConversionState()
 
-    public init(version: String, logger: Logger, weightURL: URL? = nil) {
+    public init(version: String, logger: Logger, weightURL: URL? = nil, rerankCount: Int = 8, cacheSize: Int = 16) {
         self.version = version
         self.logger = logger
         self.weightURL = weightURL ?? bundledZenzWeightURL
+        self.rerankCount = rerankCount
+        self.cacheSize = cacheSize
         // コンバータ初期化
         converter = KanaKanjiConverter.withDefaultDictionary()
     }
@@ -116,6 +132,25 @@ private func sanitizeYomi(yomi: String) -> String {
     /// call only and never logged.
     public func convert(yomi rawYomi: String, leftContext: String? = nil, inferenceLimit: Int = 1) -> [String] {
         let trimmed = rawYomi.trimmingCharacters(in: .whitespacesAndNewlines)
+        // macSKK sends the same request several times while typing; answer repeats from a small
+        // cache. The key holds a hash of the context, not the context itself.
+        var hasher = Hasher()
+        hasher.combine(trimmed)
+        hasher.combine(leftContext)
+        hasher.combine(inferenceLimit)
+        let key = hasher.finalize()
+        if cacheSize > 0, let cached = state.cache.first(where: { $0.key == key }) {
+            return cached.candidates
+        }
+        let candidates = convertUncached(trimmed, leftContext: leftContext, inferenceLimit: inferenceLimit)
+        if cacheSize > 0 {
+            state.cache.append((key, candidates))
+            if state.cache.count > cacheSize { state.cache.removeFirst() }
+        }
+        return candidates
+    }
+
+    private func convertUncached(_ trimmed: String, leftContext: String?, inferenceLimit: Int) -> [String] {
         if let (stem, okuriKana) = splitOkuri(trimmed) {
             return convertOkuriAri(stem: stem, okuriKana: okuriKana, leftContext: leftContext, inferenceLimit: inferenceLimit)
         }
@@ -155,7 +190,37 @@ private func sanitizeYomi(yomi: String) -> String {
         converter.stopComposition()
         var composingText = ComposingText()
         composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
-        return converter.requestCandidates(composingText, options: option).mainResults
+        let results = converter.requestCandidates(composingText, options: option).mainResults
+        guard let leftContext, !leftContext.isEmpty else { return results }
+        return rerank(results, yomi: yomi, leftContext: leftContext)
+    }
+
+    /// Reorders the top full-reading candidates by the model's log P(candidate | context, reading).
+    /// The converter alone lets context choose only its first candidate.
+    private func rerank(_ results: [Candidate], yomi: String, leftContext: String) -> [Candidate] {
+        guard rerankCount > 1 else { return results }
+        #if canImport(llama)
+        let slots = Array(results.indices.filter { results[$0].rubyCount == yomi.count }.prefix(min(rerankCount, ZenzScorer.maxCandidates)))
+        guard slots.count > 1 else { return results }
+        if state.scorer == nil, !state.scorerFailed {
+            state.scorer = ZenzScorer(weightURL: weightURL)
+            state.scorerFailed = state.scorer == nil
+            if state.scorerFailed { logger.warning("Could not load the model for reranking; using converter order.") }
+        }
+        guard let scorer = state.scorer,
+              let reading = yomi.applyingTransform(.hiraganaToKatakana, reverse: false),
+              let scores = scorer.scores(leftContext: leftContext, readingKatakana: reading, candidates: slots.map { results[$0].text })
+        else { return results }
+        // Stable sort by score; ties keep the converter's order.
+        let reordered = zip(slots, scores).enumerated()
+            .sorted { a, b in a.element.1 != b.element.1 ? a.element.1 > b.element.1 : a.offset < b.offset }
+            .map { results[$0.element.0] }
+        var out = results
+        for (slot, candidate) in zip(slots, reordered) { out[slot] = candidate }
+        return out
+        #else
+        return results
+        #endif
     }
 
     public func run(host: String = "127.0.0.1", port: Int = 1178, incomingCharset: String.Encoding = .utf8, inferenceLimit: Int = 1, leftContextProvider: LeftContextProvider? = nil, leftContextLength: Int = defaultLeftContextLength) async throws {

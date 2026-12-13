@@ -60,7 +60,7 @@ apt install libgomp1
 ```sh
 azoo-key-skkserv [--port <port-number>] [--incoming-charset <charset>] [--inference-limit <limit>]
                  [--context none|ax] [--context-length <n>] [--context-apps <bundle-ids>]
-                 [--context-deny-apps <bundle-ids>] [--log-context-status] [--zenz-weight <path>]
+                 [--context-deny-apps <bundle-ids>] [--rerank <n>] [--log-context-status] [--zenz-weight <path>]
                  [--help] [--version]
 ```
 
@@ -79,17 +79,24 @@ zenz-v3の左文脈(`leftSideContext`)として渡します。例えば `はし`
 - GUI版はApp Sandboxが有効でアクセシビリティAPIを使えないため、この機能はCLI版のみです。
 - macSKKはskkservの候補を辞書ファイルの候補の**後ろ**に並べるため、文脈による並べ替えが効くのはskkserv由来の候補の中だけです(辞書にない語や長い読みで効果が出やすい)。
 
-計測例 (Apple M1, release build, `--inference-limit 3`, 文脈を直接与えるベンチマーク):
+変換エンジン単体では文脈が効くのは第1候補だけで、残りは辞書順になります。そこで文脈がある場合は、
+上位 `--rerank` 個(既定8、0で無効)の候補を zenz-v3 で「文脈+読み→候補」の対数確率で採点し直して並べ替えます。
 
-| 読み | 文脈 | 先頭候補 (small) | 先頭候補 (xsmall) |
+計測例 (Apple M1, release build, `--inference-limit 3`, zenz-v3.2-small, 文脈を直接与えるベンチマーク、上位3候補):
+
+| 読み | 文脈 | 並べ替えなし | 並べ替えあり (`--rerank 8`) |
 |---|---|---|---|
-| かみ | なし / コピー用の / 美容院で | 神 / 紙 / 髪 | 神 / 紙 / 髪 |
-| いし | なし / 本人の / 道端の | 医師 / 意思 / 石 | 医師 / 意思 / 石 |
-| こうえん | なし / 子供と / 教授の | 公演 / 公園 / 講演 | 公園 / 公園 / 講演 |
-| はし | なし / 机の / ご飯の | 橋 / 端 / 橋 | 橋 / 端 / 箸 |
+| はし | ご飯を食べるので | 橋 走 箸 | 箸 走 橋 |
+| はし | 机の | 端 橋 走 | 端 箸 橋 |
+| かみ | 美容院で | 髪 神 噛み | 髪 噛み 神 |
+| いし | 本人の | 意思 医師 良し | 意思 意志 医師 |
+| かえる | 池の | 変える 帰る 買える | 帰る 変える 買える |
+| はかる | 体重を | 計る 図る 測る | 計る 測る 量る |
+| あつい | この本は | 熱い 暑い 厚い | 熱い アツい 厚い |
+| かk (送りあり) | 絵を | 描 書 辛 | 描 書 欠 |
 
-1要求あたりの変換時間の中央値は small で文脈なし 54.2ms / 文脈あり 55.1ms、xsmall で 41.7ms / 43.0ms。
-AXでの文脈取得は TextEdit で 1〜10ms 程度でした(応答しないアプリでは最大でタイムアウト 50ms×2)。
+1要求あたりの変換時間の中央値は、文脈なし 56ms、文脈あり(並べ替えあり)76ms。送りありは子音から送り仮名を補って最大2通り変換するため、文脈ありで約160ms。
+AXでの文脈取得は TextEdit で 1〜10ms 程度でした(応答しないアプリではタイムアウト 100ms で打ち切り、取得に失敗した場合は1回だけ再試行)。
 
 #### アクセシビリティ権限について
 
@@ -124,7 +131,7 @@ sudo chown -R root:wheel /usr/local/opt/azoo-key-skkserv/$v
 
 **扱い**
 - 文脈と読みはログに出しません(`--log-context-status` でもアプリのbundle identifierと文字数・スキップ理由のみ)。
-- 文脈は要求の処理中だけメモリ上にあり、保存・送信しません。変換器の学習も無効(`learningType: .nothing`)です。
+- 文脈は要求の処理中だけメモリ上にあり、保存・送信しません。macSKKが同じ要求を繰り返し送ってくるため直近16件の変換結果を再利用していますが、そのキーには文脈そのものではなくハッシュ値だけを使います。並べ替え用のモデルも同じローカルファイルから読み込みます。変換器の学習も無効(`learningType: .nothing`)です。
 - サーバーは `127.0.0.1` でだけ待ち受けます。ネットワーク通信を行うコードはありません(モデルはローカルファイルから読み込み)。
 - モデルは `scripts/fetch-model.sh` が固定リビジョンから取得してSHA-256を検証します。AzooKeyKanaKanjiConverter(とそれが参照するllama.cppのxcframework)はPackage.swift/Package.resolvedでリビジョン固定です。
 

@@ -44,6 +44,9 @@ struct AzooKeySkkserv: ParsableCommand {
     ))
     var contextDenyApps: String?
 
+    @Option(help: "With left context, rescore this many top candidates with the model and reorder them (0 = off).")
+    var rerank: Int = 8
+
     @Flag(help: "Log, per request, which app context was read from and how many characters (or why it was skipped). Never logs the text itself.")
     var logContextStatus = false
 
@@ -133,7 +136,7 @@ func makeLeftContextProvider(_ options: AzooKeySkkserv) -> LeftContextProvider? 
 
 func runServer(context: AzooKeySkkserv) async throws {
     let weightURL = context.zenzWeight.map { URL(fileURLWithPath: $0) }
-    let server = await SKKServer(version: version, logger: logger, weightURL: weightURL)
+    let server = await SKKServer(version: version, logger: logger, weightURL: weightURL, rerankCount: context.rerank)
     await server.prepare()
     try await server.run(
         host: "127.0.0.1",

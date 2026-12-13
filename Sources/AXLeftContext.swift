@@ -60,7 +60,7 @@ struct AXLeftContextReader: Sendable {
     let allowlist: Set<String>?
     let denylist: Set<String>
     /// Per-call AX messaging timeout, so an unresponsive app cannot stall conversion.
-    let timeout: Float = 0.05
+    let timeout: Float = 0.1
 
     /// Whether this process has the Accessibility grant. With `prompt`, macOS shows its
     /// "allow in System Settings" dialog if the grant is missing.
@@ -89,6 +89,11 @@ struct AXLeftContextReader: Sendable {
         AXUIElementSetMessagingTimeout(systemWide, timeout)
         var focusedValue: CFTypeRef?
         var focusError = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedValue)
+        if focusError == .cannotComplete {
+            // The app was busy (typically while the IME updates its marked text). Retry once.
+            usleep(10_000)
+            focusError = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedValue)
+        }
         if focusError != .success, let front = NSWorkspace.shared.frontmostApplication {
             // Fallback: ask the frontmost app for its focused element (still only that element).
             let app = AXUIElementCreateApplication(front.processIdentifier)

@@ -10,7 +10,8 @@ import Logging
 ///     AZOO_BENCH=1 swift test --filter ContextBenchmark
 ///     AZOO_BENCH=1 AZOO_BENCH_WEIGHT=.build/models/zenz-v3.2-xsmall.gguf swift test --filter ContextBenchmark
 ///
-/// Optional: AZOO_BENCH_RUNS (default 10), AZOO_BENCH_INFERENCE_LIMIT (default 3, the CLI default).
+/// Optional: AZOO_BENCH_RUNS (default 10), AZOO_BENCH_INFERENCE_LIMIT (default 3, the CLI default),
+/// AZOO_BENCH_RERANK (default 8; 0 disables model reranking).
 @Suite("ContextBenchmark", .enabled(if: ProcessInfo.processInfo.environment["AZOO_BENCH"] == "1"))
 struct ContextBenchmark {
     struct Case {
@@ -25,6 +26,9 @@ struct ContextBenchmark {
         Case(yomi: "こうえん", contexts: [nil, "子供と", "教授の", "劇団の"]),
         Case(yomi: "いし", contexts: [nil, "病院の", "本人の", "道端の"]),
         Case(yomi: "かえる", contexts: [nil, "池の", "家に"]),
+        Case(yomi: "はかる", contexts: [nil, "体重を", "時間を", "解決を"]),
+        Case(yomi: "あつい", contexts: [nil, "今日は", "このお茶は", "この本は"]),
+        Case(yomi: "かk", contexts: [nil, "手紙を", "絵を"]),
     ]
 
     @Test @MainActor func rankingAndLatency() {
@@ -33,10 +37,11 @@ struct ContextBenchmark {
         let runs = Int(env["AZOO_BENCH_RUNS"] ?? "") ?? 10
         let inferenceLimit = Int(env["AZOO_BENCH_INFERENCE_LIMIT"] ?? "") ?? 3
 
-        let server = SKKServer(version: "bench", logger: Logger(label: "bench"), weightURL: weight)
+        let rerank = Int(env["AZOO_BENCH_RERANK"] ?? "") ?? 8
+        let server = SKKServer(version: "bench", logger: Logger(label: "bench"), weightURL: weight, rerankCount: rerank, cacheSize: 0)
         server.prepare()
 
-        print("weight: \((weight ?? bundledZenzWeightURL).lastPathComponent), inferenceLimit: \(inferenceLimit), runs: \(runs)")
+        print("weight: \((weight ?? bundledZenzWeightURL).lastPathComponent), inferenceLimit: \(inferenceLimit), rerank: \(rerank), runs: \(runs)")
         print("| yomi | left context | top 3 | median ms | p90 ms |")
         print("|---|---|---|---:|---:|")
         var noContext: [Double] = []
