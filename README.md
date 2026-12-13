@@ -97,14 +97,15 @@ AXでの文脈取得は TextEdit で 1〜10ms 程度でした(応答しないア
 
 - ターミナルから直接起動すると、権限はターミナルアプリ側に紐づきます(ターミナルに権限を与えることになるので非推奨)。launchd(LaunchAgent)やログイン項目から起動し、実行ファイル自身に権限を与えてください。
 - 許可は実行ファイルのコード署名(ad-hoc署名の場合はcdhash)に紐づきます。**再ビルドすると許可は無効になり**、再度許可し直す必要があります(一覧には古い項目が残りますが効きません。削除して追加し直してください)。
-- 置き換えるときは上書きコピー(`cp` で同じファイルを上書き)をしないでください。macOSが古い署名をキャッシュし続け、再許可しても「許可されていない」扱いのままになることがあります。いったん削除してから配置するか、新しいパスに配置してください。
+- 置き換えるときは上書きコピー(`cp` で同じファイルを上書き)をしないでください。macOS(tccd)がそのパスの古い署名をキャッシュし続け、再許可しても「許可されていない」扱いのままになりました(削除してから配置し直しても解消せず、新しいパスに配置して許可し直すと解消しました)。更新時はバージョンごとのディレクトリなど新しいパスに配置し、古い項目を削除して新しいパスを許可してください。
 - 他のツールが気軽に書き換えられない、固定のパスに置いてください。例:
 
 ```sh
-sudo install -d -o root -g wheel -m 755 /usr/local/opt/azoo-key-skkserv
-sudo rm -rf /usr/local/opt/azoo-key-skkserv/*
-sudo cp -R .build/release/azoo-key-skkserv .build/release/*.bundle .build/release/llama.framework /usr/local/opt/azoo-key-skkserv/
-sudo chown -R root:wheel /usr/local/opt/azoo-key-skkserv
+v=0.4.0
+sudo install -d -o root -g wheel -m 755 /usr/local/opt/azoo-key-skkserv/$v
+sudo cp -R .build/release/azoo-key-skkserv .build/release/*.bundle .build/release/llama.framework /usr/local/opt/azoo-key-skkserv/$v/
+sudo chown -R root:wheel /usr/local/opt/azoo-key-skkserv/$v
+# 許可する実行ファイル: /usr/local/opt/azoo-key-skkserv/$v/azoo-key-skkserv
 ```
 
 ## セキュリティ (`--context ax`)
