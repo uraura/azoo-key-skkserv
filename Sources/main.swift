@@ -119,8 +119,8 @@ func makeLeftContextProvider(_ options: AzooKeySkkserv) -> LeftContextProvider? 
             let outcome = reader.readWithOutcome()
             let elapsed = ContinuousClock.now - start
             switch outcome {
-            case let .text(text, app):
-                if logStatus { logger.notice("context: \(app): read \(text.count) chars in \(elapsed)") }
+            case let .text(text, app, path):
+                if logStatus { logger.notice("context: \(app): read \(text.count) chars via \(path) in \(elapsed)") }
                 return .text(text)
             case let .skipped(reason, app):
                 if logStatus { logger.notice("context: \(app ?? "-"): skipped (\(reason)) in \(elapsed)") }

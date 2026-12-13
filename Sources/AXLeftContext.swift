@@ -5,8 +5,9 @@
 //
 // What it reads, and when:
 //   - Only when called, i.e. once per skkserv conversion request ("1<yomi> ").
-//   - Only the focused UI element (asked of the system-wide element, or of the frontmost
-//     app if that fails): no walking of the UI tree, no other elements, windows or apps.
+//   - Only the focused UI element (asked of the system-wide element, or, if that fails, of
+//     the app owning the frontmost window, found by its PID in the window list): no walking
+//     of the UI tree, no other elements, windows or apps. Window titles are not read.
 //   - Only these attributes of that element: role, subrole, the selected text range
 //     (the cursor position) and the string for a range of at most `maxLength` UTF-16
 //     units ending at the cursor (kAXStringForRangeParameterizedAttribute). It never
@@ -73,7 +74,7 @@ struct AXLeftContextReader: Sendable {
     /// Outcome of one read. `skipped` carries a reason for the opt-in status log; it never
     /// contains text from the app.
     enum Outcome {
-        case text(String, app: String)
+        case text(String, app: String, path: String)
         case skipped(String, app: String?)
         /// The app could not answer in time; the caller may fall back to a recent result.
         case busy
@@ -85,18 +86,21 @@ struct AXLeftContextReader: Sendable {
         let systemWide = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(systemWide, timeout)
         var focusedValue: CFTypeRef?
+        var path = "system"
         var focusError = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedValue)
-        if focusError == .cannotComplete {
-            // The app is busy (typically while the IME updates its marked text). Retrying or
-            // asking the app directly only adds latency, so give up at once.
-            return .busy
+        if focusError != .success {
+            // In a launchd-started server every system-wide query fails at once with
+            // kAXErrorCannotComplete. Ask the app owning the frontmost normal window for its
+            // focused element instead (still only that one element). The window list is always
+            // current, unlike NSWorkspace.frontmostApplication in a process without a run loop.
+            path = "app"
+            if let pid = Self.frontmostWindowOwnerPID() {
+                let app = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(app, timeout)
+                focusError = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedValue)
+            }
         }
-        if focusError != .success, let front = NSWorkspace.shared.frontmostApplication {
-            // Fallback: ask the frontmost app for its focused element (still only that element).
-            let app = AXUIElementCreateApplication(front.processIdentifier)
-            AXUIElementSetMessagingTimeout(app, timeout)
-            focusError = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focusedValue)
-        }
+        if focusError == .cannotComplete { return .busy }
         guard focusError == .success, let focusedValue, CFGetTypeID(focusedValue) == AXUIElementGetTypeID() else {
             return .skipped("no focused element (AXError \(focusError.rawValue))", app: nil)
         }
@@ -139,7 +143,17 @@ struct AXLeftContextReader: Sendable {
         guard error == .success, let text = result as? String else {
             return .skipped("string-for-range unsupported (AXError \(error.rawValue), role \(role ?? "?"))", app: bundleID)
         }
-        return .text(text, app: bundleID)
+        return .text(text, app: bundleID, path: path)
+    }
+
+    /// PID of the owner of the frontmost on-screen window at the normal window layer.
+    /// Only the owner PID and layer are read; window titles and contents are not.
+    static func frontmostWindowOwnerPID() -> pid_t? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for window in windows where (window[kCGWindowLayer as String] as? Int) == 0 {
+            if let pid = window[kCGWindowOwnerPID as String] as? pid_t { return pid }
+        }
+        return nil
     }
 
     private func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
