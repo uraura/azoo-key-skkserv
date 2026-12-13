@@ -6,9 +6,10 @@
 </div>
 
 [AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter)を変換に利用するskkservです。  
-AzooKeyKanaKanjiConverterから参照される、ニューラルかな漢字変換システム「Zenzai」で利用するモデルは[zenz-v1](https://huggingface.co/Miwa-Keita/zenz-v1)を利用させていただいています。
+AzooKeyKanaKanjiConverterから参照される、ニューラルかな漢字変換システム「Zenzai」で利用するモデルは[zenz-v3.2-small](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)を利用させていただいています。
 
-zenz-v1はKeita Miwa ([𝕏](https://x.com/miwa_ensan))さんによって開発され、[CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)で提供されています。
+zenz-v3.2-small(および比較に使った[zenz-v3.2-xsmall](https://huggingface.co/Miwa-Keita/zenz-v3.2-xsmall-gguf))はKeita Miwa ([𝕏](https://x.com/miwa_ensan))さんによって開発され、[CC-BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/deed.ja)で提供されています。
+モデルはリポジトリに含めず、`scripts/fetch-model.sh` がHugging Faceの固定リビジョンから取得し、SHA-256を検証して `Core/Sources/Core/zenz-v3.gguf` に配置します。
 
 Linux環境向けのバイナリには[llama.cpp](https://github.com/ggml-org/llama.cpp)の[Shared Object](https://github.com/ggml-org/llama.cpp/releases/tag/b4846)を同梱させていただいております。  
 かつ `RUNPATH` を `$ORIGIN` にpatchさせていただいております。
@@ -30,6 +31,8 @@ https://github.com/user-attachments/assets/614f87b9-062a-4710-92e2-f275eb80703f
 ## インストール
 
 ### macOS
+
+ソースからビルドする場合(CLI・GUIとも)は、先に `scripts/fetch-model.sh` でモデルを取得してください。
 
 macOS版はGUIアプリケーションを配布しています。([mtgto](https://github.com/mtgto)さんありがとうございます！)  
 [Releases](https://github.com/gitusp/azoo-key-skkserv/releases)に `.dmg` ファイルが置いてあるので、そちらからインストールしてください。  
@@ -55,8 +58,74 @@ apt install libgomp1
 ## 使い方
 
 ```sh
-azoo-key-skkserv [--port <port-number>] [--incoming-charset <charset>] [--inference-limit <limit>] [--help] [--version]
+azoo-key-skkserv [--port <port-number>] [--incoming-charset <charset>] [--inference-limit <limit>]
+                 [--context none|ax] [--context-length <n>] [--context-apps <bundle-ids>]
+                 [--context-deny-apps <bundle-ids>] [--log-context-status] [--zenz-weight <path>]
+                 [--help] [--version]
 ```
+
+### 文脈を考慮した変換 (`--context ax`, macOS CLI版のみ)
+
+SKKサーバープロトコルでは読みしか送られてこないため、`--context ax` を指定すると、変換要求を受けたその時点で
+macOSのアクセシビリティAPIを使い、前面アプリでフォーカスされているテキスト欄のカーソル直前の文字列を読み取り、
+zenz-v3の左文脈(`leftSideContext`)として渡します。例えば `はし` は「机の」の後では `端`、
+`かみ` は「美容院で」の後では `髪` が先頭候補になります。
+
+- 取得した文字列からはSKKのインライン入力中の部分(`▽よみ` / `▼候補`)を取り除き、現在の行の末尾 `--context-length` 文字(既定100)だけを使います。
+- 文脈が取れない場合(未許可、ターミナル、対応していないアプリ、denylistのアプリなど)は文脈なしで変換します。
+- `--context-apps com.apple.TextEdit,com.apple.Notes` のようにbundle identifierを列挙すると、そのアプリからだけ読み取ります(allowlistモード、推奨)。
+- `--context-deny-apps` で組み込みのdenylist(パスワードマネージャ、キーチェーンアクセス、システム設定、ターミナル類、macSKK自身)に追加できます。
+- `--log-context-status` は要求ごとに「どのアプリから何文字読んだか/なぜ読まなかったか」をログに出します(文字列そのものは出しません)。
+- GUI版はApp Sandboxが有効でアクセシビリティAPIを使えないため、この機能はCLI版のみです。
+- macSKKはskkservの候補を辞書ファイルの候補の**後ろ**に並べるため、文脈による並べ替えが効くのはskkserv由来の候補の中だけです(辞書にない語や長い読みで効果が出やすい)。
+
+計測例 (Apple M1, release build, `--inference-limit 3`, 文脈を直接与えるベンチマーク):
+
+| 読み | 文脈 | 先頭候補 (small) | 先頭候補 (xsmall) |
+|---|---|---|---|
+| かみ | なし / コピー用の / 美容院で | 神 / 紙 / 髪 | 神 / 紙 / 髪 |
+| いし | なし / 本人の / 道端の | 医師 / 意思 / 石 | 医師 / 意思 / 石 |
+| こうえん | なし / 子供と / 教授の | 公演 / 公園 / 講演 | 公園 / 公園 / 講演 |
+| はし | なし / 机の / ご飯の | 橋 / 端 / 橋 | 橋 / 端 / 箸 |
+
+1要求あたりの変換時間の中央値は small で文脈なし 54.2ms / 文脈あり 55.1ms、xsmall で 41.7ms / 43.0ms。
+AXでの文脈取得は TextEdit で 1〜10ms 程度でした(応答しないアプリでは最大でタイムアウト 50ms×2)。
+
+#### アクセシビリティ権限について
+
+システム設定 > プライバシーとセキュリティ > アクセシビリティ で、**実行ファイルそのもの**を許可してください。
+
+- ターミナルから直接起動すると、権限はターミナルアプリ側に紐づきます(ターミナルに権限を与えることになるので非推奨)。launchd(LaunchAgent)やログイン項目から起動し、実行ファイル自身に権限を与えてください。
+- 許可は実行ファイルのコード署名(ad-hoc署名の場合はcdhash)に紐づきます。**再ビルドすると許可は無効になり**、再度許可し直す必要があります(一覧には古い項目が残りますが効きません。削除して追加し直してください)。
+- 置き換えるときは上書きコピー(`cp` で同じファイルを上書き)をしないでください。macOSが古い署名をキャッシュし続け、再許可しても「許可されていない」扱いのままになることがあります。いったん削除してから配置するか、新しいパスに配置してください。
+- 他のツールが気軽に書き換えられない、固定のパスに置いてください。例:
+
+```sh
+sudo install -d -o root -g wheel -m 755 /usr/local/opt/azoo-key-skkserv
+sudo rm -rf /usr/local/opt/azoo-key-skkserv/*
+sudo cp -R .build/release/azoo-key-skkserv .build/release/*.bundle .build/release/llama.framework /usr/local/opt/azoo-key-skkserv/
+sudo chown -R root:wheel /usr/local/opt/azoo-key-skkserv
+```
+
+## セキュリティ (`--context ax`)
+
+アクセシビリティ権限は強力(他アプリの画面内容を読める)なので、読み取りは以下に限定しています。実装は `Sources/AXLeftContext.swift` の1ファイルにまとめています。
+
+**読むもの・タイミング**
+- skkservの変換要求(`1よみ `)を受けたときだけ。常駐監視やポーリングはしません。
+- フォーカスされているUI要素1つだけ(システム全体のフォーカス要素、取れなければ前面アプリのフォーカス要素)。UIツリーの走査、他のウィンドウ・他のアプリの読み取りはしません。
+- その要素の role / subrole / 選択範囲(カーソル位置)と、カーソル直前の最大 `--context-length`+64 UTF-16単位の文字列(`kAXStringForRangeParameterizedAttribute`)だけ。テキスト欄全体の値は読みません(範囲指定の読み取りに対応していないアプリでは文脈なし)。
+- AXアクション(押下・値の設定など)は一切行いません。
+
+**読まないもの**
+- パスワード欄(role/subroleが `AXSecureTextField`)。
+- denylistのアプリ(1Password、Bitwarden、LastPass、KeePassXC、キーチェーンアクセス、パスワード、システム設定、ターミナル類、macSKKなど)。allowlist(`--context-apps`)を指定した場合はそれ以外のアプリすべて。
+
+**扱い**
+- 文脈と読みはログに出しません(`--log-context-status` でもアプリのbundle identifierと文字数・スキップ理由のみ)。
+- 文脈は要求の処理中だけメモリ上にあり、保存・送信しません。変換器の学習も無効(`learningType: .nothing`)です。
+- サーバーは `127.0.0.1` でだけ待ち受けます。ネットワーク通信を行うコードはありません(モデルはローカルファイルから読み込み)。
+- モデルは `scripts/fetch-model.sh` が固定リビジョンから取得してSHA-256を検証します。AzooKeyKanaKanjiConverter(とそれが参照するllama.cppのxcframework)はPackage.swift/Package.resolvedでリビジョン固定です。
 
 _EUC-JP範囲外の候補があるため `--outgoing-charset` オプションはなく、サーバーからは常にUTF-8で返します。_
 
@@ -85,7 +154,17 @@ skkservの標準に準拠しているつもりです。
 ## 開発
 
 ```sh
+scripts/fetch-model.sh          # 初回のみ。モデルを取得してSHA-256を検証
 swift run azoo-key-skkserv
+swift test
+```
+
+文脈による候補順の変化とレイテンシは、AXを使わずに文脈を直接与えるベンチマークで再現できます:
+
+```sh
+AZOO_BENCH=1 swift test -c release -Xswiftc -enable-testing --filter ContextBenchmark
+scripts/fetch-model.sh xsmall   # xsmallと比較する場合
+AZOO_BENCH=1 AZOO_BENCH_WEIGHT=$PWD/.build/models/zenz-v3.2-xsmall.gguf swift test -c release -Xswiftc -enable-testing --filter ContextBenchmark
 ```
 
 ## 動作検証環境
