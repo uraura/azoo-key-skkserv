@@ -113,18 +113,21 @@ func makeLeftContextProvider(_ options: AzooKeySkkserv) -> LeftContextProvider? 
             logger.warning("Accessibility access is not granted to \(CommandLine.arguments[0]). Conversion runs without context until it is granted in System Settings > Privacy & Security > Accessibility.")
         }
         logger.notice("Left context: ax (allowlist: \(reader.allowlist.map { $0.sorted().joined(separator: ",") } ?? "all apps except denylist")).")
-        guard options.logContextStatus else { return { reader.read() } }
+        let logStatus = options.logContextStatus
         return {
             let start = ContinuousClock.now
             let outcome = reader.readWithOutcome()
             let elapsed = ContinuousClock.now - start
             switch outcome {
             case let .text(text, app):
-                logger.notice("context: \(app): read \(text.count) chars in \(elapsed)")
-                return text
+                if logStatus { logger.notice("context: \(app): read \(text.count) chars in \(elapsed)") }
+                return .text(text)
             case let .skipped(reason, app):
-                logger.notice("context: \(app ?? "-"): skipped (\(reason)) in \(elapsed)")
-                return nil
+                if logStatus { logger.notice("context: \(app ?? "-"): skipped (\(reason)) in \(elapsed)") }
+                return .none
+            case .busy:
+                if logStatus { logger.notice("context: -: busy, reusing a recent result if any, in \(elapsed)") }
+                return .unavailable
             }
         }
         #else

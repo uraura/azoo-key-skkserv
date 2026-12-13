@@ -60,7 +60,7 @@ struct AXLeftContextReader: Sendable {
     let allowlist: Set<String>?
     let denylist: Set<String>
     /// Per-call AX messaging timeout, so an unresponsive app cannot stall conversion.
-    let timeout: Float = 0.1
+    let timeout: Float = 0.05
 
     /// Whether this process has the Accessibility grant. With `prompt`, macOS shows its
     /// "allow in System Settings" dialog if the grant is missing.
@@ -75,11 +75,8 @@ struct AXLeftContextReader: Sendable {
     enum Outcome {
         case text(String, app: String)
         case skipped(String, app: String?)
-    }
-
-    func read() -> String? {
-        if case let .text(text, _) = readWithOutcome() { return text }
-        return nil
+        /// The app could not answer in time; the caller may fall back to a recent result.
+        case busy
     }
 
     func readWithOutcome() -> Outcome {
@@ -90,9 +87,9 @@ struct AXLeftContextReader: Sendable {
         var focusedValue: CFTypeRef?
         var focusError = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedValue)
         if focusError == .cannotComplete {
-            // The app was busy (typically while the IME updates its marked text). Retry once.
-            usleep(10_000)
-            focusError = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedValue)
+            // The app is busy (typically while the IME updates its marked text). Retrying or
+            // asking the app directly only adds latency, so give up at once.
+            return .busy
         }
         if focusError != .success, let front = NSWorkspace.shared.frontmostApplication {
             // Fallback: ask the frontmost app for its focused element (still only that element).
@@ -138,6 +135,7 @@ struct AXLeftContextReader: Sendable {
         let error = AXUIElementCopyParameterizedAttributeValue(
             focused, kAXStringForRangeParameterizedAttribute as CFString, param, &result
         )
+        if error == .cannotComplete { return .busy }
         guard error == .success, let text = result as? String else {
             return .skipped("string-for-range unsupported (AXError \(error.rawValue), role \(role ?? "?"))", app: bundleID)
         }

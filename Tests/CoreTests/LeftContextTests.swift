@@ -14,9 +14,10 @@ struct LeftContextTests {
         #expect(sanitizeLeftContext("川のはし", yomi: "はし") == "川の")
     }
 
-    @Test("keeps only the current line")
-    func currentLine() {
-        #expect(sanitizeLeftContext("前の段落。\nご飯の▽はし", yomi: "はし") == "ご飯の")
+    @Test("keeps the current paragraph, joining its lines")
+    func currentParagraph() {
+        #expect(sanitizeLeftContext("前の段落。\n\nご飯を\n食べるときの▽はし", yomi: "はし") == "ご飯を食べるときの")
+        #expect(sanitizeLeftContext("一行目\n二行目の▽はし", yomi: "はし") == "一行目二行目の")
     }
 
     @Test("caps length, keeping the characters nearest the cursor")
@@ -27,7 +28,7 @@ struct LeftContextTests {
     @Test("returns nil when nothing is left")
     func empty() {
         #expect(sanitizeLeftContext("▽はし", yomi: "はし") == nil)
-        #expect(sanitizeLeftContext("前の行\n", yomi: "はし") == nil)
+        #expect(sanitizeLeftContext("前の段落\n\n", yomi: "はし") == nil)
         #expect(sanitizeLeftContext("あいう", yomi: "はし", maxLength: 0) == nil)
     }
 }

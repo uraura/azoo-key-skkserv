@@ -70,6 +70,8 @@ private func sanitizeYomi(yomi: String) -> String {
 /// Mutable per-server state (the struct itself is immutable).
 @MainActor final class ConversionState {
     var cache: [(key: Int, candidates: [String])] = []
+    /// Results computed with context in the last few seconds, by reading. Holds no context text.
+    var recentWithContext: [String: (time: ContinuousClock.Instant, candidates: [String])] = [:]
     #if canImport(llama)
     var scorer: ZenzScorer?
     #endif
@@ -143,11 +145,27 @@ private func sanitizeYomi(yomi: String) -> String {
             return cached.candidates
         }
         let candidates = convertUncached(trimmed, leftContext: leftContext, inferenceLimit: inferenceLimit)
+        if let leftContext, !leftContext.isEmpty {
+            let now = ContinuousClock.now
+            state.recentWithContext = state.recentWithContext.filter { now - $0.value.time < Self.recentWindow }
+            state.recentWithContext[trimmed] = (now, candidates)
+        }
         if cacheSize > 0 {
             state.cache.append((key, candidates))
             if state.cache.count > cacheSize { state.cache.removeFirst() }
         }
         return candidates
+    }
+
+    static let recentWindow: Duration = .seconds(2)
+
+    /// The result for this reading computed with context within the last 2 seconds, if any.
+    /// Used when the app is momentarily busy: macSKK repeats requests for the same reading
+    /// while composing, and the one at conversion time is the most likely to hit a busy app.
+    func recentContextualResult(yomi rawYomi: String) -> [String]? {
+        let trimmed = rawYomi.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let entry = state.recentWithContext[trimmed], ContinuousClock.now - entry.time < Self.recentWindow else { return nil }
+        return entry.candidates
     }
 
     private func convertUncached(_ trimmed: String, leftContext: String?, inferenceLimit: Int) -> [String] {
@@ -275,9 +293,17 @@ private func sanitizeYomi(yomi: String) -> String {
                             let rawYomi = String(message.suffix(message.count - 1))
                             let yomi = sanitizeYomi(yomi: rawYomi)
                             // Read the context only now, for this request; it is not logged or kept.
-                            let leftContext = leftContextProvider?()
-                                .flatMap { sanitizeLeftContext($0, yomi: yomi, maxLength: leftContextLength) }
-                            let candidates = convert(yomi: rawYomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
+                            let candidates: [String]
+                            switch leftContextProvider?() ?? .none {
+                            case let .text(raw):
+                                let leftContext = sanitizeLeftContext(raw, yomi: yomi, maxLength: leftContextLength)
+                                candidates = convert(yomi: rawYomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
+                            case .none:
+                                candidates = convert(yomi: rawYomi, leftContext: nil, inferenceLimit: inferenceLimit)
+                            case .unavailable:
+                                candidates = recentContextualResult(yomi: rawYomi)
+                                    ?? convert(yomi: rawYomi, leftContext: nil, inferenceLimit: inferenceLimit)
+                            }
                             let content = candidates.count == 0
                             ? "4\n"
                             : "1/"
