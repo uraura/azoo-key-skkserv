@@ -40,6 +40,28 @@ private func createConvertOption(weightURL: URL, inferenceLimit: Int, version: S
     )
 }
 
+/// 送り仮名の子音(SKKの送りありエントリの末尾のローマ字)から補う送り仮名の候補。ウ段を先に試す。
+private let okuriKanaByConsonant: [Character: [String]] = [
+    "k": ["く", "き"], "s": ["す", "し"], "t": ["つ", "ち"], "n": ["ぬ", "に"], "h": ["ふ", "ひ"],
+    "m": ["む", "み"], "y": ["ゆ"], "r": ["る", "り"], "w": ["う"], "g": ["ぐ", "ぎ"],
+    "z": ["ず", "じ"], "j": ["じ"], "d": ["づ", "ぢ"], "b": ["ぶ", "び"], "p": ["ぷ", "ぴ"],
+    "a": ["あ"], "i": ["い"], "u": ["う"], "e": ["え"], "o": ["お"],
+]
+
+/// `かえr` → (`かえ`, [`る`, `り`])。送りありでなければnil。
+func splitOkuri(_ yomi: String) -> (stem: String, okuriKana: [String])? {
+    guard let last = yomi.last, let kana = okuriKanaByConsonant[last] else { return nil }
+    let stem = String(yomi.dropLast())
+    guard let stemLast = stem.last, ("ぁ"..."ゖ").contains(stemLast) || stemLast == "ー" else { return nil }
+    return (stem, kana)
+}
+
+private func readingVariants(_ yomi: String) -> Set<String> {
+    yomi.applyingTransform(.hiraganaToKatakana, reverse: false)
+        .map { katakana in katakana != yomi ? Set([yomi, katakana]) : Set([yomi]) }
+        ?? Set([yomi])
+}
+
 private func sanitizeYomi(yomi: String) -> String {
     return yomi.trimmingCharacters(in: .whitespacesAndNewlines)
         .replacing(/([ぁ-ん])[a-z]$/) { matches in matches.1 }
@@ -93,7 +115,39 @@ private func sanitizeYomi(yomi: String) -> String {
     /// `leftContext` must already be sanitized (see `sanitizeLeftContext`). It is used for this
     /// call only and never logged.
     public func convert(yomi rawYomi: String, leftContext: String? = nil, inferenceLimit: Int = 1) -> [String] {
-        let yomi = sanitizeYomi(yomi: rawYomi)
+        let trimmed = rawYomi.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let (stem, okuriKana) = splitOkuri(trimmed) {
+            return convertOkuriAri(stem: stem, okuriKana: okuriKana, leftContext: leftContext, inferenceLimit: inferenceLimit)
+        }
+        let yomi = sanitizeYomi(yomi: trimmed)
+        let excludeTexts = readingVariants(yomi)
+        return requestCandidates(yomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
+            // 読み全文に対応するもの以外・読みと完全一致するもの・読みのカタカナ版と一致するものは除去
+            .filter({ result in result.rubyCount == yomi.count && !excludeTexts.contains(result.text) })
+            .map({ result in result.text })
+    }
+
+    /// 送りあり(`かえr` など)の変換。SKKは語幹+送り仮名の子音しか送ってこないので、
+    /// 子音から送り仮名を補った読み(`かえる`)全体を変換し、送り仮名で終わる候補から
+    /// 送り仮名を外した語幹(`帰`)を返す。行の確定できない子音はウ段→イ段の順に試す
+    /// (`うつくs` は `うつくし` → `美` のように形容詞もイ段で拾える)。
+    func convertOkuriAri(stem: String, okuriKana: [String], leftContext: String?, inferenceLimit: Int) -> [String] {
+        let excludeTexts = readingVariants(stem)
+        var seen = Set<String>()
+        var stems: [String] = []
+        for kana in okuriKana {
+            let yomi = stem + kana
+            for result in requestCandidates(yomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
+            where result.rubyCount == yomi.count && result.text.hasSuffix(kana) {
+                let candidate = String(result.text.dropLast(kana.count))
+                if candidate.isEmpty || excludeTexts.contains(candidate) { continue }
+                if seen.insert(candidate).inserted { stems.append(candidate) }
+            }
+        }
+        return stems
+    }
+
+    private func requestCandidates(_ yomi: String, leftContext: String?, inferenceLimit: Int) -> [Candidate] {
         let option = createConvertOption(weightURL: weightURL, inferenceLimit: inferenceLimit, version: version, leftContext: leftContext)
         // The converter keeps the previous request's Zenzai result and reuses it as a prefix
         // constraint when the same reading arrives again, which would ignore a changed context.
@@ -101,14 +155,7 @@ private func sanitizeYomi(yomi: String) -> String {
         converter.stopComposition()
         var composingText = ComposingText()
         composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
-        let results = converter.requestCandidates(composingText, options: option)
-        let excludeTexts = yomi.applyingTransform(.hiraganaToKatakana, reverse: false)
-            .map { katakana in katakana != yomi ? Set([yomi, katakana]) : Set([yomi]) }
-            ?? Set([yomi])
-        return results.mainResults
-            // 読み全文に対応するもの以外・読みと完全一致するもの・読みのカタカナ版と一致するものは除去
-            .filter({ result in result.rubyCount == yomi.count && !excludeTexts.contains(result.text) })
-            .map({ result in result.text })
+        return converter.requestCandidates(composingText, options: option).mainResults
     }
 
     public func run(host: String = "127.0.0.1", port: Int = 1178, incomingCharset: String.Encoding = .utf8, inferenceLimit: Int = 1, leftContextProvider: LeftContextProvider? = nil, leftContextLength: Int = defaultLeftContextLength) async throws {
@@ -160,11 +207,12 @@ private func sanitizeYomi(yomi: String) -> String {
                         case "0":
                             return
                         case "1":
-                            let yomi = sanitizeYomi(yomi: String(message.suffix(message.count - 1)))
+                            let rawYomi = String(message.suffix(message.count - 1))
+                            let yomi = sanitizeYomi(yomi: rawYomi)
                             // Read the context only now, for this request; it is not logged or kept.
                             let leftContext = leftContextProvider?()
                                 .flatMap { sanitizeLeftContext($0, yomi: yomi, maxLength: leftContextLength) }
-                            let candidates = convert(yomi: yomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
+                            let candidates = convert(yomi: rawYomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
                             let content = candidates.count == 0
                             ? "4\n"
                             : "1/"
