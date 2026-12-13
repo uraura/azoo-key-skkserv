@@ -23,6 +23,33 @@ struct AzooKeySkkserv: ParsableCommand {
     @Option(help: "Maximum number of inferences for AI-based conversion.")
     var inferenceLimit: Int = 3
 
+    @Option(help: ArgumentHelp(
+        "Where to get left context for conversion.",
+        discussion: "none: no context (default). ax: read up to --context-length characters before the cursor in the focused text field via the macOS Accessibility API, once per conversion request (requires the Accessibility grant; macOS only)."
+    ))
+    var context: ContextSource = .none
+
+    @Option(help: "Maximum characters of left context passed to the model.")
+    var contextLength: Int = defaultLeftContextLength
+
+    @Option(help: ArgumentHelp(
+        "Comma-separated bundle identifiers to read context from (allowlist). Other apps get no context.",
+        valueName: "bundle-ids"
+    ))
+    var contextApps: String?
+
+    @Option(help: ArgumentHelp(
+        "Comma-separated bundle identifiers never to read context from, in addition to the built-in denylist (password managers, terminals).",
+        valueName: "bundle-ids"
+    ))
+    var contextDenyApps: String?
+
+    @Flag(help: "Log, per request, which app context was read from and how many characters (or why it was skipped). Never logs the text itself.")
+    var logContextStatus = false
+
+    @Option(help: ArgumentHelp("Path to a zenz-v3 GGUF weight to use instead of the bundled one.", valueName: "path"))
+    var zenzWeight: String?
+
     func run() throws {
         Task {
             do {
@@ -56,8 +83,64 @@ enum IncomingCharset: String, ExpressibleByArgument, CaseIterable {
     }
 }
 
+// 文脈取得元オプション
+enum ContextSource: String, ExpressibleByArgument, CaseIterable {
+    case none
+    case ax
+}
+
+private func bundleIDs(_ list: String?) -> Set<String>? {
+    guard let list else { return nil }
+    return Set(list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty })
+}
+
+func makeLeftContextProvider(_ options: AzooKeySkkserv) -> LeftContextProvider? {
+    switch options.context {
+    case .none:
+        return nil
+    case .ax:
+        #if canImport(ApplicationServices) && canImport(AppKit)
+        let reader = AXLeftContextReader(
+            // Headroom for the inline preedit (▽よみ) that sanitizeLeftContext strips.
+            maxLength: options.contextLength + 64,
+            allowlist: bundleIDs(options.contextApps),
+            denylist: AXLeftContextReader.defaultDenylist.union(bundleIDs(options.contextDenyApps) ?? [])
+        )
+        if !AXLeftContextReader.isTrusted(prompt: true) {
+            logger.warning("Accessibility access is not granted to \(CommandLine.arguments[0]). Conversion runs without context until it is granted in System Settings > Privacy & Security > Accessibility.")
+        }
+        logger.notice("Left context: ax (allowlist: \(reader.allowlist.map { $0.sorted().joined(separator: ",") } ?? "all apps except denylist")).")
+        guard options.logContextStatus else { return { reader.read() } }
+        return {
+            let start = ContinuousClock.now
+            let outcome = reader.readWithOutcome()
+            let elapsed = ContinuousClock.now - start
+            switch outcome {
+            case let .text(text, app):
+                logger.notice("context: \(app): read \(text.count) chars in \(elapsed)")
+                return text
+            case let .skipped(reason, app):
+                logger.notice("context: \(app ?? "-"): skipped (\(reason)) in \(elapsed)")
+                return nil
+            }
+        }
+        #else
+        logger.warning("--context ax is only supported on macOS; running without context.")
+        return nil
+        #endif
+    }
+}
+
 func runServer(context: AzooKeySkkserv) async throws {
-    let server = await SKKServer(version: version, logger: logger)
+    let weightURL = context.zenzWeight.map { URL(fileURLWithPath: $0) }
+    let server = await SKKServer(version: version, logger: logger, weightURL: weightURL)
     await server.prepare()
-    try await server.run(host: "127.0.0.1", port: context.port, incomingCharset: context.incomingCharset.stringEncoding, inferenceLimit: context.inferenceLimit)
+    try await server.run(
+        host: "127.0.0.1",
+        port: context.port,
+        incomingCharset: context.incomingCharset.stringEncoding,
+        inferenceLimit: context.inferenceLimit,
+        leftContextProvider: makeLeftContextProvider(context),
+        leftContextLength: context.contextLength
+    )
 }

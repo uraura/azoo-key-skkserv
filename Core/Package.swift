@@ -30,7 +30,7 @@ let package = Package(
                 .product(name: "Logging", package: "swift-log"),
             ],
             resources: [
-                .copy("zenz-v1.gguf")
+                .copy("zenz-v3.gguf")
             ],
             swiftSettings: [
                 .interoperabilityMode(.Cxx)

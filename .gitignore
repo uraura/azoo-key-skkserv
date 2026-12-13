@@ -6,3 +6,6 @@ DerivedData/
 .swiftpm/configuration/registries.json
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
+
+# Zenzai weight: fetched and SHA-256 verified by scripts/fetch-model.sh
+/Core/Sources/Core/*.gguf

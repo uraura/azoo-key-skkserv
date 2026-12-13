@@ -6,16 +6,21 @@ import NIOPosix
 import KanaKanjiConverterModuleWithDefaultDictionary
 import Logging
 
-private func createZenzaiMode(inferenceLimit: Int) -> ConvertRequestOptions.ZenzaiMode {
+/// The zenz-v3 weight bundled with Core (fetched by scripts/fetch-model.sh).
+public var bundledZenzWeightURL: URL {
+    Bundle.module.url(forResource: "zenz-v3", withExtension: "gguf")!
+}
+
+private func createZenzaiMode(weightURL: URL, inferenceLimit: Int, leftContext: String?) -> ConvertRequestOptions.ZenzaiMode {
     return .on(
-        weight: Bundle.module.url(forResource: "zenz-v1", withExtension: "gguf")!,
+        weight: weightURL,
         inferenceLimit: inferenceLimit,
         personalizationMode: nil,
-        versionDependentMode: .v1
+        versionDependentMode: .v3(.init(leftSideContext: leftContext, maxLeftSideContextLength: leftContext?.count))
     )
 }
 
-private func createConvertOption(inferenceLimit: Int, version: String, requireJapanesePrediction: Bool = false) -> ConvertRequestOptions {
+private func createConvertOption(weightURL: URL, inferenceLimit: Int, version: String, leftContext: String? = nil, requireJapanesePrediction: Bool = false) -> ConvertRequestOptions {
     return ConvertRequestOptions(
         // 日本語予測変換
         requireJapanesePrediction: requireJapanesePrediction,
@@ -30,7 +35,7 @@ private func createConvertOption(inferenceLimit: Int, version: String, requireJa
         sharedContainerURL: URL(fileURLWithPath: ""),
         textReplacer: .withDefaultEmojiDictionary(),
         specialCandidateProviders: KanaKanjiConverter.defaultSpecialCandidateProviders,
-        zenzaiMode: createZenzaiMode(inferenceLimit: inferenceLimit),
+        zenzaiMode: createZenzaiMode(weightURL: weightURL, inferenceLimit: inferenceLimit, leftContext: leftContext),
         metadata: .init(versionString: version)
     )
 }
@@ -45,10 +50,12 @@ private func sanitizeYomi(yomi: String) -> String {
     let converter: KanaKanjiConverter
     let version: String
     let logger: Logger
+    let weightURL: URL
 
-    public init(version: String, logger: Logger) {
+    public init(version: String, logger: Logger, weightURL: URL? = nil) {
         self.version = version
         self.logger = logger
+        self.weightURL = weightURL ?? bundledZenzWeightURL
         // コンバータ初期化
         converter = KanaKanjiConverter.withDefaultDictionary()
     }
@@ -57,7 +64,7 @@ private func sanitizeYomi(yomi: String) -> String {
         // HACK: ダミーリクエストを送信してモデルを先読みしておく
         var dummyComposingText = ComposingText()
         dummyComposingText.insertAtCursorPosition("もでるさきよみ", inputStyle: .direct)
-        let convertOption = createConvertOption(inferenceLimit: 1, version: version)
+        let convertOption = createConvertOption(weightURL: weightURL, inferenceLimit: 1, version: version)
         _ = converter.requestCandidates(dummyComposingText, options: convertOption)
     }
 
@@ -81,9 +88,31 @@ private func sanitizeYomi(yomi: String) -> String {
       * task.cancel()
       * ```
       */
-    public func run(host: String = "127.0.0.1", port: Int = 1178, incomingCharset: String.Encoding = .utf8, inferenceLimit: Int = 1) async throws {
-        let convertOption = createConvertOption(inferenceLimit: inferenceLimit, version: version)
-        let predictionOption = createConvertOption(inferenceLimit: inferenceLimit, version: version, requireJapanesePrediction: true)
+    /// Converts a reading into candidates, optionally conditioned on left context.
+    ///
+    /// `leftContext` must already be sanitized (see `sanitizeLeftContext`). It is used for this
+    /// call only and never logged.
+    public func convert(yomi rawYomi: String, leftContext: String? = nil, inferenceLimit: Int = 1) -> [String] {
+        let yomi = sanitizeYomi(yomi: rawYomi)
+        let option = createConvertOption(weightURL: weightURL, inferenceLimit: inferenceLimit, version: version, leftContext: leftContext)
+        // The converter keeps the previous request's Zenzai result and reuses it as a prefix
+        // constraint when the same reading arrives again, which would ignore a changed context.
+        // Every skkserv request is independent, so start from a clean state.
+        converter.stopComposition()
+        var composingText = ComposingText()
+        composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
+        let results = converter.requestCandidates(composingText, options: option)
+        let excludeTexts = yomi.applyingTransform(.hiraganaToKatakana, reverse: false)
+            .map { katakana in katakana != yomi ? Set([yomi, katakana]) : Set([yomi]) }
+            ?? Set([yomi])
+        return results.mainResults
+            // 読み全文に対応するもの以外・読みと完全一致するもの・読みのカタカナ版と一致するものは除去
+            .filter({ result in result.rubyCount == yomi.count && !excludeTexts.contains(result.text) })
+            .map({ result in result.text })
+    }
+
+    public func run(host: String = "127.0.0.1", port: Int = 1178, incomingCharset: String.Encoding = .utf8, inferenceLimit: Int = 1, leftContextProvider: LeftContextProvider? = nil, leftContextLength: Int = defaultLeftContextLength) async throws {
+        let predictionOption = createConvertOption(weightURL: weightURL, inferenceLimit: inferenceLimit, version: version, requireJapanesePrediction: true)
 
         // こちらのガイドを参考に実装した。
         // https://swiftonserver.com/using-swiftnio-channels/
@@ -109,14 +138,14 @@ private func sanitizeYomi(yomi: String) -> String {
             try await server.executeThenClose { clients in
                 for try await client in clients {
                     group.addTask {
-                        await handleClient(client: client, host: host, port: port, incomingCharset: incomingCharset, convertOption: convertOption, predictionOption: predictionOption)
+                        await handleClient(client: client, host: host, port: port, incomingCharset: incomingCharset, inferenceLimit: inferenceLimit, predictionOption: predictionOption, leftContextProvider: leftContextProvider, leftContextLength: leftContextLength)
                     }
                 }
             }
         }
     }
 
-    func handleClient(client: NIOAsyncChannel<ByteBuffer, ByteBuffer>, host: String, port: Int, incomingCharset: String.Encoding, convertOption: ConvertRequestOptions, predictionOption: ConvertRequestOptions) async {
+    func handleClient(client: NIOAsyncChannel<ByteBuffer, ByteBuffer>, host: String, port: Int, incomingCharset: String.Encoding, inferenceLimit: Int, predictionOption: ConvertRequestOptions, leftContextProvider: LeftContextProvider?, leftContextLength: Int) async {
         // クライアントが先にソケットを閉じている状態でソケットへの書き込みを行ったりすると例外が発生し、
         // そのあとの接続でinboundMessagesからメッセージが取得できなくなってしまう。
         // それを防ぐため例外をキャッチする必要がある。
@@ -132,19 +161,14 @@ private func sanitizeYomi(yomi: String) -> String {
                             return
                         case "1":
                             let yomi = sanitizeYomi(yomi: String(message.suffix(message.count - 1)))
-                            var composingText = ComposingText()
-                            composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
-                            let results = converter.requestCandidates(composingText, options: convertOption)
-                            let excludeTexts = yomi.applyingTransform(.hiraganaToKatakana, reverse: false)
-                                .map { katakana in katakana != yomi ? Set([yomi, katakana]) : Set([yomi]) }
-                                ?? Set([yomi])
-                            let candidates = results.mainResults
-                                // 読み全文に対応するもの以外・読みと完全一致するもの・読みのカタカナ版と一致するものは除去
-                                .filter({ result in result.rubyCount == yomi.count && !excludeTexts.contains(result.text) })
+                            // Read the context only now, for this request; it is not logged or kept.
+                            let leftContext = leftContextProvider?()
+                                .flatMap { sanitizeLeftContext($0, yomi: yomi, maxLength: leftContextLength) }
+                            let candidates = convert(yomi: yomi, leftContext: leftContext, inferenceLimit: inferenceLimit)
                             let content = candidates.count == 0
                             ? "4\n"
                             : "1/"
-                            + candidates.map({ result in result.text }).joined(by: "/")
+                            + candidates.joined(by: "/")
                             + "/\n"
                             try await outbound.write(allocator.buffer(string: content))
                         case "2":
