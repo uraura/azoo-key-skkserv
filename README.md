@@ -96,7 +96,19 @@ zenz-v3の左文脈(`leftSideContext`)として渡します。例えば `はし`
 | あつい | この本は | 熱い 暑い 厚い | 熱い アツい 厚い |
 | かk (送りあり) | 絵を | 描 書 辛 | 描 書 欠 |
 
-1要求あたりの変換時間の中央値は、文脈なし 56ms、文脈あり(並べ替えあり)76ms。送りありは子音から送り仮名を補って最大2通り変換するため、文脈ありで約160ms。
+1要求あたりの変換時間(直前と違う読みを変換する通常の場合、中央値):
+
+| | 連続した要求 | 0.3秒以上空けた要求 |
+|---|---:|---:|
+| 文脈なし | 17ms | 28ms |
+| 文脈あり(並べ替えあり) | 35ms | 55ms |
+
+送りありは子音から送り仮名を補って最大2通り変換するため、これより 20〜30ms 長くなります。
+しばらく入力が空くと CPU/GPU のクロックが下がるため、初回の要求は 10〜20ms 遅くなります。
+
+コンバータは前回の結果を次の変換の制約として再利用します。読みが前回と同じ、または前方一致する場合は、その状態をリセットします(15〜25ms)。
+リセットしないと文脈の変化が無視され、同じ読みの候補順も変わってしまうためです。リセットは読みが前方一致するときだけ行います。
+変換オプション(絵文字の置換辞書を含む)は起動時に一度だけ作ります。以前は要求ごとに作り直していて、20〜45ms かかっていました。
 AXでの文脈取得は TextEdit で 1〜10ms 程度でした(アプリが応答しない場合は 50ms で打ち切ります)。
 
 #### アクセシビリティ権限について
@@ -175,6 +187,13 @@ swift test
 AZOO_BENCH=1 swift test -c release -Xswiftc -enable-testing --filter ContextBenchmark
 scripts/fetch-model.sh xsmall   # xsmallと比較する場合
 AZOO_BENCH=1 AZOO_BENCH_WEIGHT=$PWD/.build/models/zenz-v3.2-xsmall.gguf swift test -c release -Xswiftc -enable-testing --filter ContextBenchmark
+```
+
+このベンチマークは同じ読みを繰り返すので、毎回リセットが入ります(最悪ケースの時間)。
+通常の入力に近い、違う読みが続く場合の時間は次で測れます(`AZOO_TIMING_GAP` は要求の間隔の秒数):
+
+```sh
+AZOO_TIMING=1 AZOO_TIMING_GAP=0.3 swift test -c release -Xswiftc -enable-testing --filter ComponentTiming
 ```
 
 ## 動作検証環境

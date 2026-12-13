@@ -42,10 +42,12 @@ struct ContextBenchmark {
         server.prepare()
 
         print("weight: \((weight ?? bundledZenzWeightURL).lastPathComponent), inferenceLimit: \(inferenceLimit), rerank: \(rerank), runs: \(runs)")
-        print("| yomi | left context | top 3 | median ms | p90 ms |")
-        print("|---|---|---|---:|---:|")
+        print("| yomi | left context | top 3 | 1st (cold) ms | median ms | p90 ms |")
+        print("|---|---|---|---:|---:|---:|")
         var noContext: [Double] = []
         var withContext: [Double] = []
+        var coldNoContext: [Double] = []
+        var coldWithContext: [Double] = []
         for c in Self.cases {
             for ctx in c.contexts {
                 var top: [String] = []
@@ -56,11 +58,13 @@ struct ContextBenchmark {
                     let d = ContinuousClock.now - start
                     times.append(Double(d.components.attoseconds) / 1e15 + Double(d.components.seconds) * 1000)
                 }
+                let cold = times[0]
+                if ctx == nil { coldNoContext.append(cold) } else { coldWithContext.append(cold) }
                 times.sort()
                 if ctx == nil { noContext += times } else { withContext += times }
                 let median = times[times.count / 2]
                 let p90 = times[min(times.count - 1, Int(Double(times.count) * 0.9))]
-                print("| \(c.yomi) | \(ctx ?? "(none)") | \(top.prefix(3).joined(separator: " ")) | \(String(format: "%.1f", median)) | \(String(format: "%.1f", p90)) |")
+                print("| \(c.yomi) | \(ctx ?? "(none)") | \(top.prefix(3).joined(separator: " ")) | \(String(format: "%.1f", cold)) | \(String(format: "%.1f", median)) | \(String(format: "%.1f", p90)) |")
             }
         }
         func summary(_ xs: [Double]) -> String {
@@ -69,5 +73,7 @@ struct ContextBenchmark {
         }
         print("no context:   \(summary(noContext))")
         print("with context: \(summary(withContext))")
+        print("cold (1st call) no context:   \(summary(coldNoContext))")
+        print("cold (1st call) with context: \(summary(coldWithContext))")
     }
 }

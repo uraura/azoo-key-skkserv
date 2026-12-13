@@ -74,6 +74,8 @@ private func sanitizeYomi(yomi: String) -> String {
     var scorer: ZenzScorer?
     #endif
     var scorerFailed = false
+    /// Reading of the previous converter call, to decide whether its cached state may be reused.
+    var lastReading: String?
 }
 
 @MainActor public struct SKKServer {
@@ -87,6 +89,8 @@ private func sanitizeYomi(yomi: String) -> String {
     /// Number of recent results kept for repeated requests (0 = no cache).
     let cacheSize: Int
     let state = ConversionState()
+    /// Built once: constructing the options (mainly the emoji text replacer) costs 20-45 ms.
+    let baseOption: ConvertRequestOptions
 
     public init(version: String, logger: Logger, weightURL: URL? = nil, rerankCount: Int = 8, cacheSize: Int = 16) {
         self.version = version
@@ -96,14 +100,15 @@ private func sanitizeYomi(yomi: String) -> String {
         self.cacheSize = cacheSize
         // コンバータ初期化
         converter = KanaKanjiConverter.withDefaultDictionary()
+        baseOption = createConvertOption(weightURL: self.weightURL, inferenceLimit: 1, version: version)
     }
 
     public func prepare() {
         // HACK: ダミーリクエストを送信してモデルを先読みしておく
         var dummyComposingText = ComposingText()
         dummyComposingText.insertAtCursorPosition("もでるさきよみ", inputStyle: .direct)
-        let convertOption = createConvertOption(weightURL: weightURL, inferenceLimit: 1, version: version)
-        _ = converter.requestCandidates(dummyComposingText, options: convertOption)
+        _ = converter.requestCandidates(dummyComposingText, options: baseOption)
+        converter.stopComposition()
     }
 
     /**
@@ -183,16 +188,25 @@ private func sanitizeYomi(yomi: String) -> String {
     }
 
     private func requestCandidates(_ yomi: String, leftContext: String?, inferenceLimit: Int) -> [Candidate] {
-        let option = createConvertOption(weightURL: weightURL, inferenceLimit: inferenceLimit, version: version, leftContext: leftContext)
-        // The converter keeps the previous request's Zenzai result and reuses it as a prefix
-        // constraint when the same reading arrives again, which would ignore a changed context.
-        // Every skkserv request is independent, so start from a clean state.
-        converter.stopComposition()
+        var option = baseOption
+        option.zenzaiMode = createZenzaiMode(weightURL: weightURL, inferenceLimit: inferenceLimit, leftContext: leftContext)
+        resetConverterIfStale(yomi: yomi)
         var composingText = ComposingText()
         composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
         let results = converter.requestCandidates(composingText, options: option).mainResults
         guard let leftContext, !leftContext.isEmpty else { return results }
         return rerank(results, yomi: yomi, leftContext: leftContext)
+    }
+
+    /// The converter keeps the previous Zenzai result and reuses it as a prefix constraint when the
+    /// next reading extends (or repeats) the previous one. That ignores a changed context and even
+    /// reorders a repeated reading, so reset then. Resetting recreates the llama context
+    /// (15-25 ms), so skip it for unrelated readings, where the cached state does not apply.
+    private func resetConverterIfStale(yomi: String) {
+        if let last = state.lastReading, yomi.hasPrefix(last) || last.hasPrefix(yomi) {
+            converter.stopComposition()
+        }
+        state.lastReading = yomi
     }
 
     /// Reorders the top full-reading candidates by the model's log P(candidate | context, reading).
@@ -224,7 +238,12 @@ private func sanitizeYomi(yomi: String) -> String {
     }
 
     public func run(host: String = "127.0.0.1", port: Int = 1178, incomingCharset: String.Encoding = .utf8, inferenceLimit: Int = 1, leftContextProvider: LeftContextProvider? = nil, leftContextLength: Int = defaultLeftContextLength) async throws {
-        let predictionOption = createConvertOption(weightURL: weightURL, inferenceLimit: inferenceLimit, version: version, requireJapanesePrediction: true)
+        let predictionOption = {
+            var option = baseOption
+            option.requireJapanesePrediction = true
+            option.zenzaiMode = createZenzaiMode(weightURL: weightURL, inferenceLimit: inferenceLimit, leftContext: nil)
+            return option
+        }()
 
         // こちらのガイドを参考に実装した。
         // https://swiftonserver.com/using-swiftnio-channels/
@@ -298,6 +317,7 @@ private func sanitizeYomi(yomi: String) -> String {
                             let yomi = sanitizeYomi(yomi: String(message.suffix(message.count - 1)))
                             var composingText = ComposingText()
                             composingText.insertAtCursorPosition(yomi, inputStyle: .direct)
+                            resetConverterIfStale(yomi: yomi)
                             let results = converter.requestCandidates(composingText, options: predictionOption)
                             var seen = Set<String>()
                             let candidates = results.mainResults
